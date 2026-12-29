@@ -69,11 +69,8 @@ const OPEN = "reviewer.open", OPEN_TTL = 30_000, FULL = "reviewer.full";
 // Diff lines shown at most; with the unchanged lines filled in, file lines at
 // most (a bigger file shows its hunks only). A fold this short is just shown.
 const DIFF_LINES = 1500, FILE_LINES = 30000, FILE_BYTES = 2_000_000, SHORT_GAP = 2;
-// Flags for the automatic git reads (the same ones Herdr's Changes panel
-// uses): never take index.lock, which an agent's commit may need at the same
-// moment; never start a repo's fsmonitor just because it got focus; never
-// rewrite the index from git diff. Clicked actions such as commit run as is.
-const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+// Never take index.lock or rewrite the index; respect the user's core.fsmonitor config.
+const READ = ["--no-optional-locks", "-c", "diff.autoRefreshIndex=false"];
 // The code font: the terminal's (`font` in settings, JetBrains Mono when
 // unset), one size smaller than the terminal (`font_size`, 14 when unset);
 // `props.font_size` overrides. Rows and widths scale with it.
@@ -266,10 +263,8 @@ export default class Changes extends View {
         if (this.currentKey() !== context) return;
         if (top.code !== 0) { this.root = null; this.files = []; this.setLines([]); this.open = null; this.error = "Not a git repository"; return; }
         const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
-        const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
-        if (status.code !== 0) throw new Error(status.stderr);
         const head = await git(["rev-parse", "--verify", "HEAD"]);
-        const hasHead = head.code === 0;
+        const hasHead = head.code === 0, headSha = hasHead ? head.stdout.trim() : null;
         // The scope in use (remembered per repo), and what this repo offers.
         // A request for a commit (`ref`) picks that commit's scope, as a click in the list would.
         const scopeKey = `${on ?? ""}:${root}`, requested = this.requestedFile(request, root, on);
@@ -281,7 +276,11 @@ export default class Changes extends View {
         }
         const remembered = (shared(SCOPE) ?? {})[scopeKey];
         let [scope, sha] = wanted ? ["commit", wanted] : root === this.root ? [this.scope, this.sha] : remembered?.startsWith("commit:") ? ["commit", remembered.slice(7)] : [remembered ?? null, null];
-        const info = hasHead ? await this.scopes(git, scope === "commit" ? sha : null) : { branch: null, base: null, last: null, merge: null, commit: null };
+        const statusArgs = ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"];
+        const [info, initialStatus] = await Promise.all([
+          hasHead ? this.scopes(git, scope === "commit" ? sha : null, headSha) : Promise.resolve({ branch: null, base: null, last: null, merge: null, commit: null }),
+          scope === "commit" ? Promise.resolve(null) : git(statusArgs),
+        ]);
         if (!scope) scope = info.merge ? "branch" : "work";
         if (scope === "branch" && !info.merge) scope = "work";
         if (scope === "last" && !info.last) scope = "work";
@@ -290,28 +289,33 @@ export default class Changes extends View {
         // What is diffed: the working tree against one ref, or a picked commit against its parent.
         const range = scope === "commit" ? [info.commit.parent, info.commit.sha] : [scope === "branch" ? info.merge : scope === "last" ? `${info.last}~1` : "HEAD"];
         // Files: what differs in the range, plus (for the working tree) untracked files and conflicts from the status.
-        const stats = {}, changed = new Map();
-        const results = hasHead ? [await git(["diff", ...range, "--numstat", "-z", "--no-renames"])] : [await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await git(["diff", "--numstat", "-z", "--no-renames"])];
+        const stats = {}, changed = new Map(), rawEntries = [];
+        const statusPromise = scope === "commit" ? Promise.resolve(null) : (initialStatus ? Promise.resolve(initialStatus) : git(statusArgs));
+        const diffPromises = hasHead
+          ? [git(["diff", ...range, "--raw", "--numstat", "-z", "--no-renames"])]
+          : [git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), git(["diff", "--numstat", "-z", "--no-renames"])];
+        const [status, ...results] = await Promise.all([statusPromise, ...diffPromises]);
+        if (status && status.code !== 0) throw new Error(status.stderr);
         for (const result of results) {
           if (result.code !== 0) throw new Error(result.stderr);
-          for (const entry of result.stdout.split("\0")) {
-            const [a, d, ...parts] = entry.split("\t");
-            if (!parts.length) continue;
-            const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
+          const parts = result.stdout.split("\0");
+          for (let i = 0; i < parts.length; i++) {
+            const entry = parts[i];
+            if (!entry) continue;
+            if (entry.startsWith(":")) {
+              if (i + 1 < parts.length) rawEntries.push([parts[++i], entry.slice(-1)]);
+              continue;
+            }
+            const [a, d, ...rest] = entry.split("\t");
+            if (!rest.length) continue;
+            const path = rest.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
             stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
           }
         }
-        if (hasHead) {
-          const names = await git(["diff", ...range, "--name-status", "-z", "--no-renames"]);
-          if (names.code !== 0) throw new Error(names.stderr);
-          const parts = names.stdout.split("\0");
-          // With diff.autoRefreshIndex off, a file whose stat changed but whose
-          // content did not (touched, rewritten unchanged) is listed as M here
-          // with no numstat line, until something else refreshes the index.
-          for (let i = 0; i + 1 < parts.length && parts[i]; i += 2) { if (parts[i][0] !== "M" || stats[parts[i + 1]]) changed.set(parts[i + 1], parts[i][0]); }
-        }
+        // With diff.autoRefreshIndex off, a touched-but-unchanged file appears as M in --raw with no --numstat line.
+        for (const [path, st] of rawEntries) { if (st !== "M" || stats[path]) changed.set(path, st); }
         // A picked commit is history: the working tree's state is not part of it.
-        const entries = scope === "commit" ? [] : status.stdout.split("\0").filter(Boolean);
+        const entries = status ? status.stdout.split("\0").filter(Boolean) : [];
         for (const entry of entries) {
           const xy = entry.slice(0, 2), path = entry.slice(3);
           if (xy === "??") changed.set(path, "?");
@@ -386,31 +390,40 @@ export default class Changes extends View {
   // (props.base, else origin/HEAD, else main, else master), the merge
   // base with it (null when on the base itself), HEAD's short hash
   // when it has a parent, and the picked commit `sha` (null when it is gone).
-  async scopes(git, sha) {
+  async scopes(git, sha, headSha) {
     const out = async (args) => { const r = await git(args); return r.code === 0 ? r.stdout.trim() : null; };
-    const branch = await out(["rev-parse", "--abbrev-ref", "HEAD"]);
-    let base = typeof props()?.base === "string" ? props().base : null;
-    if (!base) { const h = await out(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]); if (h) base = h.replace(/^refs\/remotes\/origin\//, ""); }
-    if (!base) for (const b of ["main", "master"]) { if (await out(["rev-parse", "--verify", "-q", `refs/heads/${b}`]) !== null) { base = b; break; } }
-    let merge = null;
-    if (base && branch !== base) {
+    const propBase = typeof props()?.base === "string" ? props().base : null;
+    const [branch, originHead, hasParent, headLog, found] = await Promise.all([
+      out(["rev-parse", "--abbrev-ref", "HEAD"]),
+      propBase ? Promise.resolve(null) : out(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]),
+      out(["rev-parse", "--verify", "-q", "HEAD~1"]),
+      out(["log", "-1", "--format=%h%x1f%s"]),
+      sha ? out(["log", "-1", "--format=%H%x1f%h%x1f%s", `${sha}^{commit}`, "--"]) : Promise.resolve(null),
+    ]);
+    let base = propBase || (originHead ? originHead.replace(/^refs\/remotes\/origin\//, "") : null);
+    if (!base) {
+      const [hasMain, hasMaster] = await Promise.all([
+        out(["rev-parse", "--verify", "-q", "refs/heads/main"]),
+        out(["rev-parse", "--verify", "-q", "refs/heads/master"]),
+      ]);
+      base = hasMain !== null ? "main" : hasMaster !== null ? "master" : null;
+    }
+    const mergePromise = (async () => {
+      if (!base || branch === base) return null;
       const baseRef = (await out(["rev-parse", "--verify", "-q", `refs/heads/${base}`])) !== null ? base : `origin/${base}`;
-      merge = await out(["merge-base", baseRef, "HEAD"]);
-      if (merge && (await out(["rev-parse", "HEAD"])) === merge) merge = null;
-    }
-    const last = (await out(["rev-parse", "--verify", "-q", "HEAD~1"])) !== null ? await out(["rev-parse", "--short", "HEAD"]) : null;
-    const subject = last ? await out(["log", "-1", "--format=%s"]) : null;
-    let commit = null;
-    if (sha) {
-      const found = await out(["log", "-1", "--format=%H%x1f%h%x1f%s", `${sha}^{commit}`, "--"]);
-      if (found) {
-        const [full, short, title] = found.split("\x1f");
-        // A root commit is diffed against the empty tree.
-        const parent = (await out(["rev-parse", "--verify", "-q", `${full}~1`])) ?? (await out(["hash-object", "-t", "tree", "/dev/null"]));
-        if (parent) commit = { sha: full, short, subject: title, parent };
-      }
-    }
-    return { branch, base, merge, last, subject, commit };
+      const m = await out(["merge-base", baseRef, "HEAD"]);
+      return m && headSha !== m ? m : null;
+    })();
+    const commitPromise = (async () => {
+      if (!found) return null;
+      const [full, short, title] = found.split("\x1f");
+      // A root commit is diffed against the empty tree.
+      const parent = (await out(["rev-parse", "--verify", "-q", `${full}~1`])) ?? (await out(["hash-object", "-t", "tree", "/dev/null"]));
+      return parent ? { sha: full, short, subject: title, parent } : null;
+    })();
+    const [merge, commit] = await Promise.all([mergePromise, commitPromise]);
+    const [shortHead, subject] = hasParent !== null && headLog ? headLog.split("\x1f") : [null, null];
+    return { branch, base, merge, last: shortHead, subject, commit };
   }
 
   // The scope's name for the header and the submit message.
