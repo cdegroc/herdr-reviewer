@@ -37,19 +37,27 @@
 //          base: the branch reviews are against (default: origin/HEAD, else main, else master) }.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle, Popover } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, nextCommand, props, shared, setShared } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, nextCommand, props, shared, setShared, appHome, home, checking } from "herdr";
 import { tokenize, languageOf } from "./highlight.js";
 import { ask } from "./ask.js";
 import { palette } from "./palette.js";
 import { Dialog } from "./dialog.js";
 
-function location() {
+function paneLocation() {
   const space = spaces().find((s) => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
 }
-const key = () => JSON.stringify(location());
+const paneKey = () => JSON.stringify(paneLocation());
+const tabTerminals = () => {
+  const tab = focused()?.tab;
+  const terms = tab ? panes().filter((p) => p.tab === tab && p.terminal).map((p) => p.terminal) : [];
+  return [...new Set([...terms, "default"])];
+};
+const expandHome = (p) => typeof p === "string" ? (p === "~" ? home() : p.startsWith("~/") ? `${home()}/${p.slice(2)}` : p).replace(/\/+$/, "") : "";
+const targetLabel = (p) => p ? p.split("/").filter(Boolean).pop() || p : "Focused pane";
+const targetDetail = (p) => { const h = home(); return p.startsWith(h + "/") ? "~/" + p.slice(h.length + 1) : p; };
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
 const NONE = "#00000000", SENT = "reviewer.sent", DRAFTS = "reviewer.drafts", SCOPE = "reviewer.scope";
 // The review scopes, in picker order; "commit" (one picked commit vs its
@@ -139,6 +147,7 @@ export default class Changes extends View {
     this.comments = []; this.composer = null; this.handle = cx.focus_handle(); this.scroll = VirtualListScrollHandle.new();
     this.fontSize = codeSize(); this.row = rowOf(this.fontSize); this.unfolded = new Set();
     this.scope = "work"; this.sha = null; this.scopeInfo = null; this.choosingScope = false; this.range = ["HEAD"]; this.log = null;
+    this.targets = []; this.selectedTarget = null; this.choosingTarget = false; this.targetsSig = ""; this.paneKey = paneKey(); this.tabId = focused()?.tab ?? "default";
     this.input = InputState.new({ placeholder: "Commit message" });
     this.input.on("change", (_e, cx) => {
       const hadMessage = Boolean(this.message.trim());
@@ -155,7 +164,8 @@ export default class Changes extends View {
     this.note.on("change", (_e, cx) => { this.noteText = this.note.value(); if (this.composer?.editing) this.rebuild(); cx.notify(); });
     this.noteText = "";
     this.refresh(cx);
-    cx.timer.every(10000, (cx) => this.refresh(cx));
+    if (!checking()) this.loadTargets(cx, false);
+    cx.timer.every(10000, (cx) => { this.loadTargets(cx, false); this.refresh(cx); });
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -164,9 +174,64 @@ export default class Changes extends View {
         else if (c === "clear") this.setComments([], cx);
         else if (c === "scope") this.cycleScope(cx);
         else if (c === "full") this.toggleFull(cx);
+        else if (c === "targets") this.loadTargets(cx, true);
+        else if (c === "targets_clear") { this.choosingTarget = false; this.loadTargets(cx, false); }
         cx.notify();
       }
     });
+  }
+
+  currentLocation() {
+    if (this.selectedTarget) return { cwd: this.selectedTarget, on: null };
+    return paneLocation();
+  }
+
+  currentKey() {
+    return JSON.stringify(this.currentLocation());
+  }
+
+  loadTargets(cx, selectFirst) {
+    if (checking()) return;
+    const tabId = focused()?.tab ?? "default", keys = tabTerminals();
+    cx.spawn(async (cx) => {
+      const dir = `${appHome()}/data/reviewer-targets`;
+      const contents = await Promise.all(keys.map((k) => readTextFile(`${dir}/${k}.txt`).catch(() => "")));
+      if ((focused()?.tab ?? "default") !== tabId) return;
+      const sig = contents.join("\0");
+      if (!selectFirst && sig === this.targetsSig) return;
+      this.targetsSig = sig;
+      const entries = [];
+      let order = 0;
+      for (const raw of contents) {
+        if (!raw) continue;
+        for (const line of raw.split("\n")) {
+          if (!line) continue;
+          const sep = line.indexOf("\t");
+          const ts = sep > 0 ? Number(line.slice(0, sep)) || 0 : 0;
+          const p = expandHome(sep > 0 ? line.slice(sep + 1) : line);
+          if (p) entries.push({ ts, order: order++, path: p });
+        }
+      }
+      entries.sort((a, b) => b.ts - a.ts || b.order - a.order);
+      const paths = [...new Set(entries.map((e) => e.path))];
+      this.targets = paths;
+      if (paths.length > 0) {
+        this.paneKey = paneKey();
+        this.selectedTarget = selectFirst || !this.selectedTarget || !paths.includes(this.selectedTarget) ? paths[0] : this.selectedTarget;
+      } else {
+        this.selectedTarget = null;
+      }
+      this.refresh(cx);
+      cx.notify();
+    });
+  }
+
+  selectTarget(path, cx) {
+    this.choosingTarget = false;
+    this.paneKey = paneKey();
+    this.selectedTarget = path;
+    this.refresh(cx);
+    cx.notify();
   }
 
   watch(root, cx) {
@@ -183,7 +248,7 @@ export default class Changes extends View {
   }
 
   refresh(cx) {
-    const { cwd, on } = location(), context = key(), request = shared(OPEN);
+    const { cwd, on } = this.currentLocation(), context = this.currentKey(), request = shared(OPEN);
     if ((this.loading && context === this.context) || this.busy) return;
     // The request this refresh answers; render never starts another refresh
     // for the same id, so a repo whose git keeps failing is read once, not in a loop.
@@ -198,7 +263,7 @@ export default class Changes extends View {
     cx.spawn(async (cx) => {
       try {
         const top = await exec("git", [...READ, "rev-parse", "--show-toplevel"], { cwd, on });
-        if (key() !== context) return;
+        if (this.currentKey() !== context) return;
         if (top.code !== 0) { this.root = null; this.files = []; this.setLines([]); this.open = null; this.error = "Not a git repository"; return; }
         const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
         const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
@@ -259,7 +324,7 @@ export default class Changes extends View {
           const stat = stats[path] ?? { add: 0, del: 0 };
           files.push({ path, status: s, fresh, ...stat });
         }
-        if (key() !== context) return;
+        if (this.currentKey() !== context) return;
         if (root !== this.root || scope !== this.scope || sha !== this.sha || range.join(" ") !== this.range.join(" ")) { this.setLines([]); }
         const changedSet = root !== this.root || scope !== this.scope || sha !== this.sha;
         this.root = root; this.on = on; this.hasHead = hasHead; this.scope = scope; this.sha = sha; this.scopeInfo = info; this.range = range;
@@ -283,10 +348,10 @@ export default class Changes extends View {
         if (!this.open && !this.closed && files.length) this.open = files[0].path;
         if (this.open) {
           try { await this.load(this.open, context); }
-          catch { if (key() === context) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
+          catch { if (this.currentKey() === context) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
         }
-      } catch (e) { if (key() === context) this.error = String(e); }
-      finally { if (key() === context) this.loading = false; cx.notify(); }
+      } catch (e) { if (this.currentKey() === context) this.error = String(e); }
+      finally { if (this.currentKey() === context) this.loading = false; cx.notify(); }
     });
   }
 
@@ -382,7 +447,7 @@ export default class Changes extends View {
     if (!root || !this.hasHead) return;
     cx.spawn(async (cx) => {
       const r = await exec("git", [...READ, "log", "--first-parent", `-n${LOG_SIZE}`, "--format=%H%x1f%h%x1f%s%x1f%ar%x1f%an", ...(merge ? [`${merge}..HEAD`] : []), "--"], { cwd: root, on });
-      if (key() !== context || root !== this.root) return;
+      if (this.currentKey() !== context || root !== this.root) return;
       this.log = r.code !== 0 ? [] : r.stdout.split("\n").filter(Boolean).map((l) => { const [sha, short, subject, when, author] = l.split("\x1f"); return { sha, short, subject, when, author }; });
       cx.notify();
     });
@@ -416,7 +481,7 @@ export default class Changes extends View {
       }
     }
     if (lines.length > (lines.some((l) => l[0] === "=") ? FILE_LINES + DIFF_LINES : DIFF_LINES)) lines = lines.slice(0, DIFF_LINES);
-    if (key() === context && this.open === path) this.setLines(lines.map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), path);
+    if (this.currentKey() === context && this.open === path) this.setLines(lines.map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), path);
   }
 
   setLines(lines, path) {
@@ -634,7 +699,7 @@ export default class Changes extends View {
   }
 
   commit(cx) {
-    if (!this.message.trim() || !this.root || this.busy || this.loading || this.context !== key()) return;
+    if (!this.message.trim() || !this.root || this.busy || this.loading || this.context !== this.currentKey()) return;
     const root = this.root, on = this.on, context = this.context, message = this.message.trim();
     this.busy = true; this.note_ = null;
     cx.spawn(async (cx) => {
@@ -643,11 +708,31 @@ export default class Changes extends View {
           const r = await exec("git", args, { cwd: root, on });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         }
-        if (key() === context) { this.message = ""; this.input.set_value(""); }
-      } catch (e) { if (key() === context) this.note_ = `Commit failed: ${e}`; }
+        if (this.currentKey() === context) { this.message = ""; this.input.set_value(""); }
+      } catch (e) { if (this.currentKey() === context) this.note_ = `Commit failed: ${e}`; }
       finally { this.busy = false; this.refresh(cx); cx.notify(); }
     });
     cx.notify();
+  }
+
+  targetPicker(t) {
+    const check = (on) => on ? svg("mods/reviewer/check.svg").size(12).text_color(t.accent) : div().w(12);
+    const label = targetLabel(this.selectedTarget);
+    const box = h_flex().id("target-box").h(24).px(8).gap(6).max_w(200).items_center().rounded(6).border_1().border_color(this.choosingTarget ? t.accent : t.border).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
+      .tooltip(this.selectedTarget ? targetDetail(this.selectedTarget) : "Following focused pane")
+      .child(div().min_w(0).truncate().text_size(12).child(label))
+      .child(svg("mods/reviewer/chevron-down.svg").size(11).flex_none().text_color(t.dim));
+    return Popover.new("target").open(this.choosingTarget).on_open_change((open, cx) => { this.choosingTarget = open; cx.notify(); })
+      .trigger(box)
+      .content(v_flex().mt(4).min_w(300).max_w(440).p(6).gap(2).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
+        .children(this.targets.map((p, idx) =>
+          h_flex().id(`target-${idx}`).px(10).py(7).gap(10).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.selectTarget(p, cx))
+            .child(v_flex().flex_1().min_w(0).gap(2).child(div().text_size(12).truncate().child(targetLabel(p))).child(div().text_size(11).text_color(t.dim).truncate().child(targetDetail(p))))
+            .child(check(this.selectedTarget === p))))
+        .child(div().mt(4).mx(4).border_t(1).border_color(t.border))
+        .child(h_flex().id("target-focused").px(10).py(7).gap(10).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.selectTarget(null, cx))
+          .child(v_flex().flex_1().min_w(0).gap(2).child(div().text_size(12).child("Focused pane")).child(div().text_size(11).text_color(t.dim).truncate().child(targetDetail(paneLocation().cwd || ""))))
+          .child(check(this.selectedTarget === null))));
   }
 
   // The scope picker: a small select-looking box with the scope's name; a
@@ -750,9 +835,17 @@ export default class Changes extends View {
 
   render(cx) {
     if (this.dialog) return this.dialog.render(cx);
+    const pk = paneKey(), tabId = focused()?.tab ?? "default";
+    if (tabId !== this.tabId) {
+      this.tabId = tabId; this.paneKey = pk;
+      this.targets = []; this.selectedTarget = null; this.choosingTarget = false; this.targetsSig = "";
+      this.loadTargets(cx, false);
+    } else if (pk !== this.paneKey) {
+      this.paneKey = pk; this.selectedTarget = null;
+    }
     const request = shared(OPEN);
     if (request != null && this.stale(request)) cx.timer.after(1, () => setShared(OPEN, null));
-    else if (key() !== this.context || (request?.id !== this.tried && this.requestedFile(request) !== null)) this.refresh(cx);
+    else if (this.currentKey() !== this.context || (request?.id !== this.tried && this.requestedFile(request) !== null)) this.refresh(cx);
     const size = codeSize();
     if (size !== this.fontSize) { this.fontSize = size; this.row = rowOf(size); this.measure(); }
     // "Full file" may have been switched in another copy of the panel.
@@ -778,6 +871,7 @@ export default class Changes extends View {
       })
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child("Changes"))
+        .when(this.targets.length > 0, (e) => e.child(this.targetPicker(t)))
         .child(div().h(24).px(8).flex().items_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.muted).child(`${this.files.length} files`))
         .when(Boolean(this.root) && this.hasHead, (e) => e.child(this.scopePicker(t)))
         .child(div().flex_1())
@@ -830,7 +924,7 @@ export default class Changes extends View {
     const context = this.context;
     if (this.open) cx.spawn(async (cx) => {
       try { await this.load(path, context); }
-      catch (e) { if (key() === context && this.open === path) this.note_ = `Cannot preview this diff (too large or unreadable): ${e}`; }
+      catch (e) { if (this.currentKey() === context && this.open === path) this.note_ = `Cannot preview this diff (too large or unreadable): ${e}`; }
       cx.notify();
     });
     cx.notify();

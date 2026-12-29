@@ -109,7 +109,7 @@ mod opened as an overlay of itself.
 
 The mod's version is the `version` field in `mods/reviewer/mod.json`, and
 each release is tagged `v<version>` in this repo. Installed copies carry no
-git history, so quote that field when reporting a problem. Version 0.6.1 was
+git history, so quote that field when reporting a problem. Version 0.7.0 was
 last tested on Herdr 0.1.21 (`herdr-app` 0.1.21).
 
 ## Commands and props
@@ -124,10 +124,27 @@ default):
 | `reviewer.clear` | Discard the shown scope's drafts |
 | `reviewer.scope` | Cycle Uncommitted, Last commit and vs main |
 | `reviewer.full` | Show or fold the unchanged lines (*Full file*) |
+| `reviewer.targets` | Reload the target worktree list and select the first entry |
+| `reviewer.targets_clear` | Clear the target worktree list and follow the focused pane |
 
 Block props: `palette` (`one-dark-pro`, `dark-plus` or `theme`),
 `font_size` (overrides the diff's size), `base` (the branch *vs main*
 compares against; default `origin/HEAD`, else `main`, else `master`).
+
+## Switch between worktrees (`scripts/herdr-review`)
+
+Run `scripts/herdr-review <path> [<path2> ...]` to open Reviewer on one or more
+repositories or git worktrees. Each terminal appends canonicalized paths to
+`$HERDR_APP_HOME/data/reviewer-targets/${HC_TERMINAL_ID:-default}.txt`, and
+Reviewer loads, orders (newest first), and deduplicates only the targets
+written by terminals in the active tab. Pass `--replace` to overwrite the
+current terminal's list, or `--clear` to remove it and return to the focused
+pane.
+
+Revisit this wrapper script once
+[herdr-app#835](https://github.com/herdrdev/herdr-app/issues/835) and
+[herdr-app#1501](https://github.com/herdrdev/herdr-app/issues/1501) allow
+`herdr-app do` to pass arguments and caller identity directly to mod commands.
 
 ## Open a file from another mod
 

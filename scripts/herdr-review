@@ -1,0 +1,47 @@
+#!/bin/sh
+# Workaround until herdr-app#835 and #1501 let `herdr-app do` pass args and caller to mods.
+set -eu
+
+HERDR_HOME="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+TARGETS_DIR="$HERDR_HOME/data/reviewer-targets"
+FILE="$TARGETS_DIR/${HC_TERMINAL_ID:-default}.txt"
+mkdir -p "$TARGETS_DIR"
+
+if [ "${1:-}" = "--clear" ]; then
+  rm -f "$FILE"
+  herdr-app do reviewer.targets_clear >/dev/null 2>&1 || true
+  exit 0
+fi
+
+REPLACE=0
+if [ "${1:-}" = "--replace" ]; then
+  REPLACE=1
+  shift
+fi
+
+if [ $# -eq 0 ]; then
+  set -- "$(pwd)"
+fi
+
+TS=$(date +%s)
+BUF=""
+NL='
+'
+for raw in "$@"; do
+  p=$(cd "$raw" 2>/dev/null && pwd -P) || continue
+  BUF="${TS}	${p}${NL}${BUF}"
+done
+
+if [ -n "$BUF" ]; then
+  if [ "$REPLACE" -eq 1 ]; then
+    TMP="$FILE.tmp.$$"
+    printf '%s' "$BUF" > "$TMP"
+    mv -f "$TMP" "$FILE"
+  else
+    printf '%s' "$BUF" >> "$FILE"
+  fi
+fi
+
+herdr-app do layout.select '{"stack":"panel-body","child":"changes"}' >/dev/null
+herdr-app do layout.show '{"id":"panel"}' >/dev/null
+herdr-app do reviewer.targets >/dev/null 2>&1 || true
