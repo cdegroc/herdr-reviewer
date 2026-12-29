@@ -17,7 +17,9 @@ fill, `foreground` text at 13px. Top to bottom:
 
 - **Header, 42px**, 14px side padding, 1px `border` line below: "Changes"
   in semibold, then every control in the row 24px tall with 12px text and
-  6px corners: an "N files" chip (1px `border`, `muted` text, 8px side
+  6px corners: when `data/reviewer-targets/<terminal>.txt` lists paths for terminals in the active tab, a **target
+  picker** `Popover` (max 200px trigger, 300–440px list) to switch between
+  listed worktrees or return to "Focused pane"; then an "N files" chip (1px `border`, `muted` text, 8px side
   padding), then the **scope picker**: a select-looking box (`raised`,
   1px `border`, `accent` while open) reading "Uncommitted", "Last commit",
   "vs main" or "Commit <short hash>" with an 11px chevron; it is a `Popover` whose list
